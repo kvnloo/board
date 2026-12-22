@@ -90,10 +90,11 @@ if (applied === null || applied < current) await backend.migrate()
 ## Timers
 
 Scheduled messages, leases running out, and watchers' and sync's retries run
-on timers. Without a `scheduler`, they run in the process: on one server, a
-restart drops what's pending, as on [`local()`](./10-local.md). On Vercel, each
-instance arms the pending ones again on its first call, so a send that came
-due while nothing ran goes out with the next request. With `vercelQueues()`,
+on timers. Without a `scheduler`, they run in the process, as on
+[`local()`](./10-local.md): a restart drops the timers, and the next instance's
+first call re-arms pending scheduled messages and resumes pending watcher and
+sync runs, so a due run goes out then and a waiting retry gets its timer back.
+With `vercelQueues()`,
 the timers outlive the instance: a deployment arms the pending ones once, when
 it takes over from the last, and after that each instance arms only those an
 earlier deployment created since.

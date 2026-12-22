@@ -39,6 +39,7 @@ import { authorizeMessage, authorizeOwn, authorizePost, blindText, CONDITIONAL_T
 import { SYNC_ACTOR, type WriteOrigin } from './origin.ts'
 import { derivedId, isKeyIdOf } from '../client/ids.ts'
 import { DroppedError, MIDDLEWARE_ACTOR } from './middleware.ts'
+import { waitUntil } from './wait-until.ts'
 import { VERSION } from '../version.ts'
 
 /** What a board kept here answers a managed sync's routes: it runs none, and Vercel's board does. */
@@ -1545,12 +1546,32 @@ function build(options: A2Options, binding: BoardBinding) {
     }
   }
 
+  const inProcess = Boolean((options.scheduler as { inProcess?: boolean } | undefined)?.inProcess)
+  /**
+   * With an in-process scheduler, its timers died with the last process: drain the board session
+   * and each configured watcher's session once so due runs go now and waiting retries get their
+   * timers back.
+   */
+  let draining: Promise<unknown> | null = null
+  function catchUp(): void {
+    if (!inProcess || draining) return
+    draining = Promise.all([
+      server.drain(BOARD_SESSION),
+      ...watchers.sessions.map((sessionId) => watchers.server.drain(sessionId)),
+    ]).catch((error: unknown) => {
+      console.warn('[board] watchers are not caught up:', (error as Error).message)
+      draining = null
+    })
+    waitUntil(draining)
+  }
+
   // The inbox's second and the watchers' last, where tests and tools look for them.
   const servers = [server, inboxServer, schedules.server, registry.server, tasks.server, inbox.server, watchers.server]
   return {
     methods,
     agreed,
     schedules,
+    catchUp,
     trust: access.trust,
     /** The scheduler's callback, for every A2 server behind the board. */
     scheduler: options.scheduler
@@ -1584,6 +1605,7 @@ export function a2(options: A2Options) {
     // The first call on an instance starts the schedules catching up, and doesn't wait. Only a call
     // that isn't a scheduler's delivery takes them over: an old instance's timers mustn't take them back.
     ran.schedules.catchUp({ takeOver: !delivery.getStore() })
+    ran.catchUp()
     return ran
   }
   const methods = Object.fromEntries(

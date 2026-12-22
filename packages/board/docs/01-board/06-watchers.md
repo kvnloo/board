@@ -191,7 +191,8 @@ parallel. A `run` that throws waits 1 second, doubling to 30, and after 5
 tries it's logged and recorded as `watch.failed`, and the thread goes on. Runs
 cut short (a timeout, out of memory) count as tries too, and ones that keep
 getting cut short are given up on at the 10th. Its retries wait on timers in
-the process, so a restart drops the ones pending.
+the process. After a restart, the first call resumes pending runs and gives
+retries still waiting their timers back.
 
 A tail on Vercel's board runs the same way: in order per thread, with the same
 waits and 5 tries, and a run it gives up on is logged. A restart starts it at

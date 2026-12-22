@@ -260,6 +260,7 @@ export function createWatchers(options: {
   return {
     server,
     boardConsumer,
+    sessions: watchers.map((watcher) => watchSession(watcher.id)),
     bind: (binding: { reads: BoardReads }) => {
       reads = binding.reads
     },

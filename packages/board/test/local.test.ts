@@ -141,6 +141,48 @@ describe('local()', () => {
     }
   })
 
+  it('runs a pending watcher retry after a restart, with no new event', async () => {
+    const dir = await scratch()
+    let calls = 0
+    const open = () => {
+      const backend = local({ dir })
+      const team = board({
+        backend,
+        watch: {
+          wake: {
+            tail: 'dev',
+            run: async ({ event, board: handle }) => {
+              if (++calls === 1) throw new Error('first try')
+              await handle.reply(event.message!.id, 'recovered')
+            },
+          },
+        },
+      })
+      return { backend, team }
+    }
+    const first = open()
+    const root = await first.team.post('dev', 'deploy')
+    await vi.waitFor(() => expect(calls).toBe(1))
+    await new Promise((resolve) => setTimeout(resolve, 250))
+    await first.backend.close()
+    // Past the 1s retry wait while stopped: the next instance runs the due retry on its first call.
+    await new Promise((resolve) => setTimeout(resolve, 1200))
+
+    const second = open()
+    try {
+      await second.team.channel('dev').messages()
+      await vi.waitFor(
+        async () => {
+          expect(calls).toBe(2)
+          expect((await second.team.thread(root.id)).replies.map((m) => m.text)).toEqual(['recovered'])
+        },
+        { timeout: 10_000 },
+      )
+    } finally {
+      await second.backend.close()
+    }
+  }, 20_000)
+
   it("keeps one board per name whatever its team: there's one team here", async () => {
     const dir = await scratch()
     const acme = local({ dir })

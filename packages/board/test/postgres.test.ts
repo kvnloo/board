@@ -11,6 +11,9 @@ import { POSTGRES_SCHEMA } from '../src/store/postgres-schema.generated.ts'
 import { vercelQueues } from '../src/backend-postgres/scheduler-vercel.ts'
 import { boardScheduler } from '../src/scheduler/vercel.ts'
 import { fakeQueue } from './queue.ts'
+import type { A2Scheduler } from 'experimental-a2/server'
+import { channels, mirror } from '../src/sync/fn.ts'
+import { SyncProvider, type ProviderPost, type ResolvedTarget } from '../src/sync/provider.ts'
 import { memoryBlob } from '../src/server/blob.ts'
 import { signingBlob } from './signing-blob.ts'
 import { bearer, board, BOARD_URL, personToken } from './harness.ts'
@@ -177,6 +180,143 @@ describe(`postgres(), on ${POSTGRES}`, () => {
       }
     } finally {
       vi.unstubAllEnvs()
+    }
+  }, 20_000)
+
+  it('runs a pending watcher retry after a restart, with no new event', async () => {
+    const pool = await freshPoolWithTables()
+    let calls = 0
+    const open = () => {
+      const backend = postgres({ blob: memoryBlob(), pool })
+      const team = board({
+        backend,
+        authenticate: oidcTokens({ ...testAuth, local: testLocal }),
+        url: BOARD_URL,
+        watch: {
+          wake: {
+            tail: 'dev',
+            run: async ({ event, board: handle }) => {
+              if (++calls === 1) throw new Error('first try')
+              await handle.reply(event.message!.id, 'recovered')
+            },
+          },
+        },
+      })
+      return { backend, team }
+    }
+    const first = open()
+    const root = await first.team.post('dev', 'deploy')
+    await vi.waitFor(() => expect(calls).toBe(1))
+    // Long enough for the failure to commit its retry wait, while the retry timer is still pending.
+    await new Promise((resolve) => setTimeout(resolve, 250))
+    await first.backend.close()
+
+    const second = open()
+    try {
+      await second.team.channel('dev').messages()
+      await vi.waitFor(
+        async () => {
+          expect(calls).toBe(2)
+          expect((await second.team.thread(root.id)).replies.map((m) => m.text)).toEqual(['recovered'])
+        },
+        { timeout: 10_000 },
+      )
+    } finally {
+      await second.backend.close()
+    }
+  }, 20_000)
+
+  it('resumes pending board-session retries after a restart, with no new event', async () => {
+    const pool = await freshPoolWithTables()
+    let attempts = 0
+    const delivered: string[] = []
+    class FlakySync extends SyncProvider {
+      constructor() {
+        super({ platform: 'test', canStartThreads: true }, channels({ C1: mirror('dev') }))
+      }
+      override async receive() { return new Response('ok') }
+      override async resolveChannel() { return 'C1' }
+      override async resolveTarget(target: string): Promise<ResolvedTarget> {
+        return { target, channel: 'C1', kind: target === 'C1' ? 'channel' : 'thread' }
+      }
+      override async post(_target: string, _kind: ResolvedTarget['kind'], body: ProviderPost) {
+        if (++attempts === 1) throw new Error('first delivery')
+        delivered.push(body.markdown)
+        return { thread: 'T1', message: 'M1' }
+      }
+      override event(): never { throw new Error('unused') }
+    }
+    const open = () => {
+      const backend = postgres({ blob: memoryBlob(), pool })
+      const team = board({
+        backend,
+        authenticate: oidcTokens({ ...testAuth, local: testLocal }),
+        url: BOARD_URL,
+        sync: { test: new FlakySync() },
+      })
+      return { backend, team }
+    }
+    const first = open()
+    const root = await first.team.post('dev', 'deploy')
+    await vi.waitFor(() => expect(attempts).toBe(1))
+    await new Promise((resolve) => setTimeout(resolve, 250))
+    await first.backend.close()
+
+    const second = open()
+    try {
+      await second.team.channel('dev').messages()
+      await vi.waitFor(
+        async () => {
+          expect(delivered).toHaveLength(1)
+          expect((await second.team.sync(root.id)).targets[0]?.message).toBe('M1')
+        },
+        { timeout: 10_000 },
+      )
+      expect(delivered[0]).toContain('deploy')
+    } finally {
+      await second.backend.close()
+    }
+  }, 20_000)
+
+  it('leaves pending watcher retries to a durable scheduler instead of draining on open', async () => {
+    const pool = await freshPoolWithTables()
+    let calls = 0
+    const durable = (): A2Scheduler => ({
+      schedule: async () => {},
+      handler: () => async () => new Response(null, { status: 204 }),
+    })
+    const open = () => {
+      const backend = postgres({ blob: memoryBlob(), pool, scheduler: boardScheduler(durable()) })
+      const team = board({
+        backend,
+        authenticate: oidcTokens({ ...testAuth, local: testLocal }),
+        url: BOARD_URL,
+        watch: {
+          wake: {
+            tail: 'dev',
+            run: async () => {
+              if (++calls === 1) throw new Error('first try')
+            },
+          },
+        },
+      })
+      return { backend, team }
+    }
+    const first = open()
+    await first.team.post('dev', 'deploy')
+    await vi.waitFor(() => expect(calls).toBe(1))
+    await new Promise((resolve) => setTimeout(resolve, 250))
+    await first.backend.close()
+    // Past the 1s retry wait, with nothing running.
+    await new Promise((resolve) => setTimeout(resolve, 1200))
+
+    const second = open()
+    try {
+      await second.team.channel('dev').messages()
+      await new Promise((resolve) => setTimeout(resolve, 400))
+      expect(calls).toBe(1)
+    } finally {
+      await second.backend.close()
     }
   }, 20_000)
 
